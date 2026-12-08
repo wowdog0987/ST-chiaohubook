@@ -60,6 +60,8 @@ const DEFAULTS = Object.freeze({
     includeHidden: true,
     horaeTime: true,           // 從 HORAE 資料插入遊戲日期時間
     horaeLocation: true,       // 從 HORAE 資料插入地點
+    timeTable: true,           // 每次生成前插入「記憶時間對照」
+    timeTableDepth: 2,         // 插入在倒數第幾則訊息之前
     splitMode: 'date',         // date = 依 HORAE 日期拆段、token = 依 Token 上限拆段
     splitTokenLimit: 6000,     // 單段建議上限；超過時提醒或拆段
     stripPatterns: '<think>[\\s\\S]*?</think>\n<horae[a-z]*>[\\s\\S]*?</horae[a-z]*>',
@@ -443,6 +445,115 @@ function horaeMarker(state) {
     if (s.horaeTime && (state.date || state.time)) parts.push(`時間：${[state.date, state.time].filter(Boolean).join(' ')}`);
     if (s.horaeLocation && state.location) parts.push(`地點：${state.location}`);
     return parts.join('｜');
+}
+
+// ---------- 記憶時間對照 ----------
+// AI 不會自己算「2026-11-04 距今幾天」，常把好幾天前的事說成昨天。
+// 每次生成前，依故事裡的今天，把啟用中記憶條目的日期換算成「N 天前」，插在對話尾端附近。
+// 只放進這次送出的提示詞，不改世界書，也不存檔。
+
+const TIME_TABLE_KEY = 'chiaohubook_time_table';
+const WEEKDAYS = ['日', '一', '二', '三', '四', '五', '六'];
+const DAY_MS = 86400000;
+
+function dateToUtc(normalized) {
+    const m = String(normalized ?? '').match(/^(\d{1,4})-(\d{2})-(\d{2})$/);
+    if (!m) return null;
+    const t = Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+    return Number.isFinite(t) ? t : null;
+}
+
+/** 故事裡的今天：從最新一則有 HORAE 日期的訊息往回找。 */
+function storyToday() {
+    const chat = getContext().chat || [];
+    for (let i = chat.length - 1; i >= 0; i--) {
+        const meta = chat[i]?.horae_meta;
+        if (!meta || meta._skipHorae || !meta.timestamp?.story_date) continue;
+        const date = normalizeDate(meta.timestamp.story_date);
+        if (dateToUtc(date) !== null) return date;
+    }
+    return null;
+}
+
+/** 從條目內容抓出今天以前的日期，回傳最早與最晚。 */
+function entryDateRange(content, todayUtc) {
+    const found = String(content ?? '').match(/\d{1,4}\s*[/\-.年]\s*\d{1,2}\s*[/\-.月]\s*\d{1,2}/g) || [];
+    // 只算今天以前的日期；內容裡提到的未來約定不列入
+    const times = found.map(s => dateToUtc(normalizeDate(s))).filter(t => t !== null && t <= todayUtc);
+    if (!times.length) return null;
+    return { from: Math.min(...times), to: Math.max(...times) };
+}
+
+function relativeDay(days) {
+    if (days < 0) return `${-days} 天後`;
+    if (days === 0) return '今天';
+    if (days === 1) return '昨天';
+    if (days === 2) return '前天';
+    if (days < 7) return `${days} 天前`;
+    if (days < 28) return `約 ${Math.max(1, Math.round(days / 7))} 週前`;
+    if (days < 365) return `約 ${Math.max(1, Math.round(days / 30))} 個月前`;
+    return `約 ${Math.round(days / 365)} 年前`;
+}
+
+function shortDate(utc, todayUtc) {
+    const d = new Date(utc);
+    const sameYear = d.getUTCFullYear() === new Date(todayUtc).getUTCFullYear();
+    const md = `${pad(d.getUTCMonth() + 1, 2)}-${pad(d.getUTCDate(), 2)}`;
+    return sameYear ? md : `${d.getUTCFullYear()}-${md}`;
+}
+
+/** 產生對照表文字；沒有今天日期或沒有可換算的記憶時回傳空字串。 */
+async function buildTimeTable() {
+    const today = storyToday();
+    const todayUtc = dateToUtc(today);
+    const bookName = boundBook();
+    if (todayUtc === null || !bookName) return '';
+    let data;
+    try {
+        data = await loadWorldInfo(bookName);
+    } catch {
+        return '';
+    }
+    const rows = [];
+    for (const item of listItems(data)) {
+        if (item.disabled) continue;
+        const range = entryDateRange(item.content, todayUtc);
+        if (!range) continue;
+        const oldDays = Math.round((todayUtc - range.from) / DAY_MS);
+        const newDays = Math.round((todayUtc - range.to) / DAY_MS);
+        const dates = range.from === range.to
+            ? shortDate(range.from, todayUtc)
+            : `${shortDate(range.from, todayUtc)}～${shortDate(range.to, todayUtc)}`;
+        const oldLabel = relativeDay(oldDays);
+        const newLabel = relativeDay(newDays);
+        const label = oldLabel === newLabel ? oldLabel : `${oldLabel}～${newLabel}`;
+        const title = sanitizeTitle(item.title).slice(0, 40);
+        rows.push({ sort: range.from, text: `- ${title}（${dates}）：${label}` });
+    }
+    if (!rows.length) return '';
+    rows.sort((a, b) => a.sort - b.sort);
+    const weekday = WEEKDAYS[new Date(todayUtc).getUTCDay()];
+    return [
+        `【記憶時間對照】故事裡的今天是 ${today}（${weekday}）。下面是世界書記憶中各事件距今多久；提起這些事時照這張表說時間，超過兩天的事不要說成「昨天」。`,
+        ...rows.slice(-40).map(r => r.text),
+    ].join('\n');
+}
+
+async function updateTimeTable() {
+    const ctx = getContext();
+    const s = settings();
+    let text = '';
+    if (s.timeTable) {
+        try {
+            text = await buildTimeTable();
+        } catch (error) {
+            console.warn(LOG, '記憶時間對照產生失敗', error);
+        }
+    }
+    const depth = Math.max(0, toInt(s.timeTableDepth) ?? DEFAULTS.timeTableDepth);
+    // position 1 = IN_CHAT（插在對話中），role 0 = system
+    ctx.setExtensionPrompt(TIME_TABLE_KEY, text, 1, depth, false, 0);
+    return text;
 }
 
 /** 直接從聊天陣列讀取樓層，包含已隱藏（is_system）的樓層，不改動隱藏狀態。 */
@@ -878,6 +989,15 @@ function panelHtml() {
         <label class="checkbox_label"><input type="checkbox" data-setting="includeHidden" ${s.includeHidden ? 'checked' : ''}> 讀取已隱藏的樓層（不會改動隱藏狀態）</label>
         <label class="checkbox_label"><input type="checkbox" data-setting="horaeTime" ${s.horaeTime ? 'checked' : ''}> 從 HORAE 讀取遊戲日期時間（有變化時插入一行【時間：…】）</label>
         <label class="checkbox_label"><input type="checkbox" data-setting="horaeLocation" ${s.horaeLocation ? 'checked' : ''}> 從 HORAE 讀取地點</label>
+        <h4>記憶時間對照</h4>
+        <label class="checkbox_label"><input type="checkbox" data-setting="timeTable" ${s.timeTable ? 'checked' : ''}> 每次回覆前，把記憶條目的日期換算成「N 天前」告訴 AI</label>
+        <div class="chb-grid">
+            <label>插入位置（倒數第幾則訊息前）</label><input class="text_pole" type="number" min="0" data-setting="timeTableDepth" value="${esc(s.timeTableDepth)}">
+        </div>
+        <div class="chb-muted">今天的日期讀自 HORAE，只列目前聊天綁定世界書裡啟用中的大綱與整合。只放進當次送出的內容，不改世界書。</div>
+        <button class="menu_button" id="chb-time-preview">預覽目前的時間對照</button>
+
+        <h4>拆段</h4>
         <div class="chb-grid">
             <label>範圍太長時的拆段方式</label>
             <select class="text_pole" data-setting="splitMode">
@@ -1514,6 +1634,13 @@ function bindPanel($root) {
         $root.find(`[data-prompt-state="${key}"]`).text('使用預設（插件更新時自動套用新版）');
     });
     $root.on('click', '#chb-clean', runCleanup);
+    $root.on('click', '#chb-time-preview', async () => {
+        const text = await updateTimeTable();
+        const body = text
+            ? `<pre class="code chb-big" style="white-space:pre-wrap">${esc(text)}</pre><div class="chb-muted">約 ${await countTokens(text)} tokens</div>`
+            : `<p>${settings().timeTable ? '目前沒有可換算的內容：需要 HORAE 的日期，以及聊天綁定的世界書裡有含日期的啟用中記憶。' : '這個功能目前是關閉的。'}</p>`;
+        new Popup(`<div class="chb-form"><h3>記憶時間對照</h3>${body}</div>`, POPUP_TYPE.TEXT, '', { wide: true, allowVerticalScrolling: true, leftAlign: true }).show();
+    });
     $root.on('click', '#chb-last-raw', () => {
         const raw = settings().lastRaw || '（還沒有紀錄）';
         new Popup(`<div class="chb-form"><h3>上次 AI 原始回應</h3><textarea class="text_pole chb-big" rows="20" readonly>${esc(raw)}</textarea></div>`,
@@ -1587,5 +1714,9 @@ jQuery(() => {
     settings();
     addMenuButton();
     addSettingsDrawer();
+    const ctx = getContext();
+    // ST 會等這個事件的處理完成才組提示詞，所以每次生成前都能用最新的日期重算
+    ctx.eventSource.on(ctx.eventTypes.GENERATION_AFTER_COMMANDS, updateTimeTable);
+    ctx.eventSource.on(ctx.eventTypes.CHAT_CHANGED, () => { void updateTimeTable(); });
     console.log(LOG, '已載入');
 });
