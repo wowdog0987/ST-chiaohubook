@@ -1172,7 +1172,11 @@ function renderList() {
             const tags = [
                 i.legacy ? '<span class="chb-tag">記憶書</span>' : '',
                 String(i.chatId ?? '') === chatId ? '<span class="chb-tag">此聊天</span>' : '',
-                i.disabled ? '<span class="chb-tag chb-tag-off">已停用</span>' : '',
+                (() => {
+                    const owner = integratedBy(i);
+                    if (owner) return `<span class="chb-tag chb-tag-off">已收進 ${esc(sanitizeTitle(owner.title).match(/^\[[^\]]+\]/)?.[0] || '整合')}</span>`;
+                    return i.disabled ? '<span class="chb-tag chb-tag-off">已停用</span>' : '';
+                })(),
             ].join('');
             return `<label class="chb-item"><input type="checkbox" class="chb-pick" value="${esc(i.uid)}" ${checked.has(i.uid) ? 'checked' : ''}> <span>${esc(i.title)}</span> ${tags}</label>`;
         }).join(''));
@@ -1434,12 +1438,31 @@ function parseManualJson() {
     $root.find('#chb-m-content').val(draft.content);
 }
 
+/** 這條大綱已經被哪條「啟用中」的整合收錄；沒有則回傳 null。 */
+function integratedBy(item) {
+    return state.items.find(i => i.kind === 'integration' && !i.disabled
+        && (String(item.disabledBy ?? '') === i.uid || (i.sources || []).includes(item.uid))) || null;
+}
+
 async function runIntegration() {
     if (state.busy) return;
     const sourceItems = selectedItems();
     if (sourceItems.length < 1) return toastr.warning('請先勾選要整合的大綱', '巧虎書');
     const choice = bookChoice();
     if (choice === NEW_BOOK) return toastr.warning('請先選擇有大綱的世界書', '巧虎書');
+    // 防呆：大綱已經被啟用中的整合收錄過，再整合會產生兩條內容重疊的整合，都會送給 AI
+    const covered = new Map();
+    for (const item of sourceItems) {
+        const owner = integratedBy(item);
+        if (!owner) continue;
+        if (!covered.has(owner.uid)) covered.set(owner.uid, { owner, items: [] });
+        covered.get(owner.uid).items.push(item);
+    }
+    if (covered.size) {
+        const lines = [...covered.values()].map(({ owner, items }) => `大綱${esc(formatSourceList(items))} 已經包含在「${esc(sanitizeTitle(owner.title))}」裡`).join('<br>');
+        const ok = await Popup.show.confirm('這些大綱已經整合過', `${lines}<br><br>再整合一次會出現內容重疊的整合，兩條都會送給 AI。建議先停用舊的那條整合再重新整合。仍要繼續嗎？`);
+        if (!ok) return;
+    }
     const prompt = buildIntegrationPrompt(sourceItems, prevIntegration());
     const s = settings();
 
