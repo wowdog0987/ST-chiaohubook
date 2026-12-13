@@ -817,9 +817,13 @@ async function showForm(html, { okText, cancelText = '取消', buttons = [] }) {
 
 /** 失敗時詢問是否重試。回傳 true = 重試。 */
 async function askRetry(error) {
-    const message = esc(error?.message || String(error));
+    const detail = describeError(error);
+    const hint = explainError(detail);
     const { result } = await showForm(
-        `<div class="chb-form"><h3>產生失敗</h3><p class="chb-error">${message}</p><p>如果是 429 或暫時性錯誤，可以稍等後重試；也可以改用其他 AI 生成，再用「手動新增」貼上。</p></div>`,
+        `<div class="chb-form"><h3>產生失敗</h3>
+            ${hint ? `<p><b>${esc(hint)}</b></p>` : ''}
+            <pre class="chb-error" style="white-space:pre-wrap;margin:0">${esc(detail)}</pre>
+            <p class="chb-muted">也可以改用其他 AI 生成，再用「手動新增」貼上。這次的錯誤已記下，設定頁「查看上次失敗原因」可以再看。</p></div>`,
         { okText: false, cancelText: '取消', buttons: [{ text: '重試', result: RESULT_RETRY, classes: ['menu_button'] }] },
     );
     return result === RESULT_RETRY;
@@ -1217,21 +1221,48 @@ function updateSelected() {
 
 // ---------- 動作 ----------
 
-/** 把錯誤整理成可讀文字：訊息、狀態碼，以及 API 回傳的錯誤內容。 */
+/**
+ * 把錯誤整理成可讀文字。ST 的連線設定檔請求會把真正的原因包在 cause 裡
+ * （外層只寫「API request failed」），所以要一路往內層讀。
+ */
 function describeError(error) {
-    const parts = [error?.message || String(error)];
-    for (const key of ['status', 'code']) {
-        if (error?.[key]) parts.push(`${key}: ${error[key]}`);
+    const parts = [];
+    let current = error;
+    for (let depth = 0; current && depth < 5; depth++) {
+        if (current instanceof Error || typeof current?.message === 'string') {
+            parts.push(current.message);
+            for (const key of ['status', 'code']) {
+                if (current[key]) parts.push(`${key}: ${current[key]}`);
+            }
+            current = current.cause;
+        } else {
+            try {
+                parts.push(typeof current === 'string' ? current : JSON.stringify(current, null, 2));
+            } catch { /* 無法序列化就略過 */ }
+            break;
+        }
     }
-    for (const key of ['error', 'cause', 'response', 'data']) {
-        const value = error?.[key];
-        if (!value) continue;
-        try {
-            const text = typeof value === 'string' ? value : JSON.stringify(value, null, 2);
-            parts.push(`${key}: ${text}`.slice(0, 2000));
-        } catch { /* 無法序列化就略過 */ }
+    return parts.filter(Boolean).join('\n').slice(0, 3000) || String(error);
+}
+
+/** 依錯誤內容給白話說明與建議。 */
+function explainError(text) {
+    if (/blocked due to|PROHIBITED_CONTENT|BLOCKLIST|SAFETY/i.test(text)) {
+        return '送出的內容被模型的安全過濾擋下。可以縮小範圍避開敏感樓層，那幾層改用「手動新增」，或換一個連線設定檔。';
     }
-    return parts.join('\n');
+    if (/Candidate text empty|no candidate|回應是空的/i.test(text)) {
+        return '模型沒有產出文字。可能是回覆被安全過濾擋下，也可能是思考過程用光了最大回應 Token；可以先到設定把「最大回應 Token」調高再試。';
+    }
+    if (/429|RESOURCE_EXHAUSTED|quota|rate limit|Too Many Requests/i.test(text)) {
+        return '額度用完或請求太頻繁，稍等一下再重試，或換一個連線設定檔。';
+    }
+    if (/401|403|PERMISSION_DENIED|API key|unauthori[sz]ed/i.test(text)) {
+        return '金鑰或權限有問題，請檢查連線設定檔的金鑰與區域設定。';
+    }
+    if (/Response not OK|timeout|timed out|504|502|503|Failed to fetch|NetworkError/i.test(text)) {
+        return '連線中斷、逾時或伺服器忙碌。範圍太大時處理比較久，可以縮小範圍；詳細錯誤會顯示在酒館的黑色視窗。';
+    }
+    return '';
 }
 
 async function runWithRetry(fn) {
@@ -1246,7 +1277,9 @@ async function runWithRetry(fn) {
                 return null;
             }
             console.error(LOG, error);
-            settings().lastError = `${new Date().toLocaleString()}\n${describeError(error)}`;
+            const detail = describeError(error);
+            const hint = explainError(detail);
+            settings().lastError = `${new Date().toLocaleString()}\n${hint ? `說明：${hint}\n\n` : ''}${detail}`;
             saveSettings();
             setBusy(false);
             if (!(await askRetry(error))) return null;
