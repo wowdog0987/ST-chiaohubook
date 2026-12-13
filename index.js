@@ -73,6 +73,7 @@ const DEFAULTS = Object.freeze({
     entryDepth: 4,
     integrationOrder: 100,
     lastRaw: '',
+    lastError: '',             // 上次失敗的時間與錯誤內容，給除錯用
 });
 
 // ---------- 設定 ----------
@@ -661,7 +662,7 @@ async function requestAI(prompt, profileId, signal) {
         text = await ctx.generateRaw({ prompt: messages, responseLength: maxTokens });
     }
     text = String(text ?? '').trim();
-    if (!text) throw new Error('AI 回應是空的');
+    if (!text) throw new Error('AI 回應是空的（常見原因：內容被模型的安全過濾擋下，或最大回應 Token 太小）');
     s.lastRaw = text;
     saveSettings();
     return text;
@@ -1044,6 +1045,7 @@ function panelHtml() {
 
         <h4>除錯</h4>
         <button class="menu_button" id="chb-last-raw">查看上次 AI 原始回應</button>
+        <button class="menu_button" id="chb-last-error">查看上次失敗原因</button>
     </section>
 </div>`;
 }
@@ -1215,6 +1217,23 @@ function updateSelected() {
 
 // ---------- 動作 ----------
 
+/** 把錯誤整理成可讀文字：訊息、狀態碼，以及 API 回傳的錯誤內容。 */
+function describeError(error) {
+    const parts = [error?.message || String(error)];
+    for (const key of ['status', 'code']) {
+        if (error?.[key]) parts.push(`${key}: ${error[key]}`);
+    }
+    for (const key of ['error', 'cause', 'response', 'data']) {
+        const value = error?.[key];
+        if (!value) continue;
+        try {
+            const text = typeof value === 'string' ? value : JSON.stringify(value, null, 2);
+            parts.push(`${key}: ${text}`.slice(0, 2000));
+        } catch { /* 無法序列化就略過 */ }
+    }
+    return parts.join('\n');
+}
+
 async function runWithRetry(fn) {
     for (;;) {
         state.abort = new AbortController();
@@ -1227,6 +1246,8 @@ async function runWithRetry(fn) {
                 return null;
             }
             console.error(LOG, error);
+            settings().lastError = `${new Date().toLocaleString()}\n${describeError(error)}`;
+            saveSettings();
             setBusy(false);
             if (!(await askRetry(error))) return null;
         } finally {
@@ -1663,6 +1684,11 @@ function bindPanel($root) {
             ? `<pre class="code chb-big" style="white-space:pre-wrap">${esc(text)}</pre><div class="chb-muted">約 ${await countTokens(text)} tokens</div>`
             : `<p>${settings().timeTable ? '目前沒有可換算的內容：需要 HORAE 的日期，以及聊天綁定的世界書裡有含日期的啟用中記憶。' : '這個功能目前是關閉的。'}</p>`;
         new Popup(`<div class="chb-form"><h3>記憶時間對照</h3>${body}</div>`, POPUP_TYPE.TEXT, '', { wide: true, allowVerticalScrolling: true, leftAlign: true }).show();
+    });
+    $root.on('click', '#chb-last-error', () => {
+        const text = settings().lastError || '（還沒有失敗紀錄）';
+        new Popup(`<div class="chb-form"><h3>上次失敗原因</h3><textarea class="text_pole chb-big" rows="14" readonly>${esc(text)}</textarea></div>`,
+            POPUP_TYPE.TEXT, '', { wide: true, allowVerticalScrolling: true, leftAlign: true }).show();
     });
     $root.on('click', '#chb-last-raw', () => {
         const raw = settings().lastRaw || '（還沒有紀錄）';
